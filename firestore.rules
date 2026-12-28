@@ -1,0 +1,151 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function hasRole(role) {
+      return signedIn() &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == role;
+    }
+
+    function active(data) {
+      return data.get('cancelled', false) == false;
+    }
+
+    function validSchedule(data) {
+      return data.shiftType in ['morning', 'afternoon', 'night'] &&
+        data.date is string && data.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+        data.start is string && data.start.matches('^([01][0-9]|2[0-3]):[0-5][0-9]$') &&
+        data.end is string && data.end.matches('^([01][0-9]|2[0-3]):[0-5][0-9]$') &&
+        ((data.shiftType == 'night' && data.end <= data.start) ||
+          (data.shiftType != 'night' && data.end > data.start));
+    }
+
+    function transition(year, month) {
+      let last = timestamp.date(year, month, 31);
+      return last - duration.value(last.dayOfWeek() % 7, 'd') + duration.value(1, 'h');
+    }
+
+    function bratislavaTime(value) {
+      let summer = value >= transition(value.year(), 3) && value < transition(value.year(), 10);
+      return value + duration.value(summer ? 2 : 1, 'h');
+    }
+
+    function unambiguous(local) {
+      return !(local.month() == 10 && local.date() == transition(local.year(), 10).date() &&
+        local.hours() == 2);
+    }
+
+    function matchesSchedule(data) {
+      let start = bratislavaTime(data.startAt);
+      let end = bratislavaTime(data.endAt);
+      return unambiguous(start) && unambiguous(end) &&
+        start.year() == int(data.date[0:4]) && start.month() == int(data.date[5:7]) &&
+        start.day() == int(data.date[8:10]) &&
+        start.hours() == int(data.start[0:2]) && start.minutes() == int(data.start[3:5]) &&
+        end.date() == start.date() + duration.value(data.shiftType == 'night' ? 1 : 0, 'd') &&
+        end.hours() == int(data.end[0:2]) && end.minutes() == int(data.end[3:5]) &&
+        data.startAt.seconds() == 0 && data.startAt.nanos() == 0 &&
+        data.endAt.seconds() == 0 && data.endAt.nanos() == 0 &&
+        data.endAt > data.startAt;
+    }
+
+    function validFutureSchedule(data) {
+      return validSchedule(data) && data.startAt is timestamp && data.endAt is timestamp &&
+        data.startAt > request.time && matchesSchedule(data);
+    }
+
+    match /users/{userId} {
+      allow get: if signedIn() && request.auth.uid == userId;
+      allow create: if signedIn() && request.auth.uid == userId &&
+        request.resource.data.keys().hasOnly(['email', 'role', 'createdAt']) &&
+        request.resource.data.keys().hasAll(['email', 'role', 'createdAt']) &&
+        request.resource.data.email == request.auth.token.email &&
+        request.resource.data.role == 'worker' &&
+        request.resource.data.createdAt == request.time;
+    }
+
+    match /shifts/{shiftId} {
+      allow read: if signedIn();
+      allow create: if hasRole('company') &&
+        request.resource.data.keys().hasOnly([
+          'shiftType', 'date', 'start', 'end', 'capacity', 'companyId',
+          'acceptedCount', 'lastAcceptedApplicationId', 'startAt', 'endAt'
+        ]) &&
+        request.resource.data.keys().hasAll([
+          'shiftType', 'date', 'start', 'end', 'capacity', 'companyId',
+          'acceptedCount', 'lastAcceptedApplicationId', 'startAt', 'endAt'
+        ]) &&
+        validFutureSchedule(request.resource.data) &&
+        request.resource.data.capacity is int && request.resource.data.capacity > 0 &&
+        request.resource.data.companyId == request.auth.uid &&
+        request.resource.data.acceptedCount == 0 &&
+        request.resource.data.lastAcceptedApplicationId == '';
+      allow update: if hasRole('company') && resource.data.companyId == request.auth.uid &&
+        active(resource.data) && active(request.resource.data) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'acceptedCount', 'lastAcceptedApplicationId'
+        ]) &&
+        resource.data.acceptedCount is int &&
+        request.resource.data.acceptedCount == resource.data.acceptedCount + 1 &&
+        request.resource.data.acceptedCount <= resource.data.capacity &&
+        request.resource.data.lastAcceptedApplicationId is string &&
+        get(/databases/$(database)/documents/applications/$(request.resource.data.lastAcceptedApplicationId)).data.status == 'pending' &&
+        get(/databases/$(database)/documents/applications/$(request.resource.data.lastAcceptedApplicationId)).data.shiftId == shiftId &&
+        get(/databases/$(database)/documents/applications/$(request.resource.data.lastAcceptedApplicationId)).data.companyId == request.auth.uid &&
+        getAfter(/databases/$(database)/documents/applications/$(request.resource.data.lastAcceptedApplicationId)).data.status == 'accepted';
+      allow update: if hasRole('company') && resource.data.companyId == request.auth.uid &&
+        active(resource.data) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['cancelled']) &&
+        request.resource.data.cancelled == true;
+      allow update: if hasRole('company') && resource.data.companyId == request.auth.uid &&
+        active(resource.data) && active(request.resource.data) &&
+        resource.data.acceptedCount is int && resource.data.acceptedCount >= 0 &&
+        request.resource.data.capacity is int && request.resource.data.capacity > 0 &&
+        request.resource.data.capacity >= resource.data.acceptedCount &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['capacity', 'date', 'start', 'end', 'shiftType', 'startAt', 'endAt']) &&
+        (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['date', 'start', 'end', 'shiftType', 'startAt', 'endAt']) ||
+          (resource.data.acceptedCount == 0 && validFutureSchedule(request.resource.data)));
+    }
+
+    match /applications/{applicationId} {
+      allow read: if signedIn() &&
+        (resource.data.workerId == request.auth.uid || resource.data.companyId == request.auth.uid);
+      allow create: if hasRole('worker') &&
+        request.resource.data.keys().hasOnly([
+          'shiftId', 'workerId', 'companyId', 'workerEmail', 'status'
+        ]) &&
+        request.resource.data.keys().hasAll([
+          'shiftId', 'workerId', 'companyId', 'workerEmail', 'status'
+        ]) &&
+        request.resource.data.shiftId is string &&
+        request.resource.data.workerId == request.auth.uid &&
+        applicationId == request.resource.data.shiftId + '_' + request.auth.uid &&
+        request.resource.data.workerEmail == request.auth.token.email &&
+        request.resource.data.status == 'pending' &&
+        get(/databases/$(database)/documents/shifts/$(request.resource.data.shiftId)).data.companyId == request.resource.data.companyId &&
+        active(getAfter(/databases/$(database)/documents/shifts/$(request.resource.data.shiftId)).data) &&
+        getAfter(/databases/$(database)/documents/shifts/$(request.resource.data.shiftId)).data.startAt is timestamp &&
+        getAfter(/databases/$(database)/documents/shifts/$(request.resource.data.shiftId)).data.endAt is timestamp &&
+        getAfter(/databases/$(database)/documents/shifts/$(request.resource.data.shiftId)).data.startAt > request.time &&
+        getAfter(/databases/$(database)/documents/shifts/$(request.resource.data.shiftId)).data.acceptedCount <
+          getAfter(/databases/$(database)/documents/shifts/$(request.resource.data.shiftId)).data.capacity;
+      allow update: if hasRole('company') && resource.data.companyId == request.auth.uid &&
+        resource.data.status == 'pending' &&
+        active(getAfter(/databases/$(database)/documents/shifts/$(resource.data.shiftId)).data) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status']) &&
+        (request.resource.data.status == 'rejected' ||
+          (request.resource.data.status == 'accepted' &&
+            get(/databases/$(database)/documents/shifts/$(resource.data.shiftId)).data.companyId == request.auth.uid &&
+            getAfter(/databases/$(database)/documents/shifts/$(resource.data.shiftId)).data.acceptedCount ==
+              get(/databases/$(database)/documents/shifts/$(resource.data.shiftId)).data.acceptedCount + 1 &&
+            getAfter(/databases/$(database)/documents/shifts/$(resource.data.shiftId)).data.acceptedCount <=
+              get(/databases/$(database)/documents/shifts/$(resource.data.shiftId)).data.capacity &&
+            getAfter(/databases/$(database)/documents/shifts/$(resource.data.shiftId)).data.lastAcceptedApplicationId == applicationId));
+      allow delete: if hasRole('worker') && resource.data.workerId == request.auth.uid &&
+        resource.data.status == 'pending';
+    }
+  }
+}

@@ -1,5 +1,5 @@
 import { initializeApp } from 'firebase/app';
-// @ts-ignore: a típusdefinícióból hiányzik, de működik
+// @ts-ignore: the React Native persistence export is missing from these types.
 import { initializeAuth, getReactNativePersistence } from 'firebase/auth';
 import { getFirestore } from 'firebase/firestore';
 import AsyncStorage from '@react-native-async-storage/async-storage';
